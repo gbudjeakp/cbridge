@@ -1,0 +1,31 @@
+{
+  "name": "cbridge",
+  "version": "0.1.0",
+  "description": "Write Arduino programs in C and call the C++ Arduino APIs and libraries from them, without writing wrappers.",
+  "keywords": [
+    "c",
+    "bindings",
+    "wrapper",
+    "arduino",
+    "extern-c"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gbudjeakp/cbridge.git"
+  },
+  "license": "MIT",
+  "headers": "cbridge.h",
+  "frameworks": "arduino",
+  "platforms": "*",
+  "build": {
+    "extraScript": "pio_script.py"
+  },
+  "export": {
+    "exclude": [
+      "tests",
+      ".gitignore",
+      "**/__pycache__",
+      "**/.pio"
+    ]
+  }
+}

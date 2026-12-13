@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "author": "cbridge",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "wokwi-arduino-uno", "id": "uno", "top": 150, "left": 0, "attrs": {} },
+    { "type": "wokwi-resistor", "id": "r1", "top": 60, "left": 60, "rotate": 90, "attrs": { "value": "220" } },
+    { "type": "wokwi-resistor", "id": "r2", "top": 60, "left": 110, "rotate": 90, "attrs": { "value": "220" } },
+    { "type": "wokwi-resistor", "id": "r3", "top": 60, "left": 160, "rotate": 90, "attrs": { "value": "220" } },
+    { "type": "wokwi-rgb-led", "id": "led", "top": -60, "left": 110, "attrs": { "common": "cathode" } }
+  ],
+  "connections": [
+    ["uno:6", "r1:2", "red", []],
+    ["uno:5", "r2:2", "green", []],
+    ["uno:3", "r3:2", "blue", []],
+    ["r1:1", "led:R", "red", []],
+    ["r2:1", "led:G", "green", []],
+    ["r3:1", "led:B", "blue", []],
+    ["led:COM", "uno:GND.1", "black", []]
+  ]
+}
