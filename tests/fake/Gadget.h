@@ -129,6 +129,25 @@ private:
 
 typedef Ring<int, 2> SmallRing;
 
+class Vec {  // has operators
+public:
+    Vec(int x = 0, int y = 0) : a(x), b(y) {}
+    int x() const { return a; }
+    int y() const { return b; }
+    Vec operator+(const Vec &o) const { return Vec(a + o.a, b + o.b); }
+    Vec operator-(const Vec &o) const { return Vec(a - o.a, b - o.b); }
+    Vec operator-() const { return Vec(-a, -b); }
+    Vec operator*(int n) const { return Vec(a * n, b * n); }
+    Vec &operator+=(const Vec &o) { a += o.a; b += o.b; return *this; }
+    bool operator==(const Vec &o) const { return a == o.a && b == o.b; }
+    int &operator[](int i) { return i ? b : a; }
+private:
+    int a, b;
+};
+
+struct OutStream {} static Out;  // like the Streaming library
+template <class T> OutStream &operator<<(OutStream &o, T v) { Serial.print(v); return o; }
+
 template <class A, class B> A scale(A a, B b) { return a * b; }
 
 namespace tools {

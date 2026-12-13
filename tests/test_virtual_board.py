@@ -49,21 +49,16 @@ Relay::Relay(int pin) : pin(pin) {}
 bool Relay::toggle() { on = !on; pinMode(pin, OUTPUT); digitalWrite(pin, on); return digitalRead(pin); }
 """
 
-SKETCH = r"""
+# Needs nothing but the serial port and the LED on the board; also used by real_board.py.
+COMMON = r"""
 #include <Arduino.h>
-#include <avr/sleep.h>
-#include <EEPROM.h>
 #include <RTClib.h>
-#include <Servo.h>
 #include <Counter.h>
 #include <cbridge.h>
-#include "relay.h"
 
-Relay relay(7);
 const byte SIZE = 3;
 int values[SIZE] = {3, 1, 2};
 Counter total(40);
-Servo servos[2];
 
 void numbers(void) {
     Serial.println(42, HEX);
@@ -115,6 +110,71 @@ void dates(void) {
     Serial.println(start.dayOfTheWeek());
 }
 
+const int LED = 13;
+static int blinks = 0;
+
+class Blinker {  // a class in the C file
+public:
+    Blinker(int pin) : pin(pin) { }
+    void update();
+private:
+    int pin;
+};
+void Blinker::update() { blinks++; digitalWrite(pin, blinks % 2); }
+Blinker blinker(LED);
+String names[] = {"red", "green"};
+
+void show(int n) { Serial.print("int "); Serial.println(n); }
+void show(const String &s) { Serial.print("String "); Serial.println(s); }
+String unit(float value, String name = "C") { return String(value, 1) + " " + name; }
+void shout(String &s) { s.toUpperCase(); s += '!'; }
+
+void limits(void) {
+    static String log = "log:";
+    int n = 7;
+    String s = "n=" + String(n) + ", " + unit(21.5);
+    shout(s);
+    show(s);
+    show(n);
+    log += s[0];
+    show(log + names[1]);
+    Serial.println(unit(1, "m") + unit(2).length() + (s == names[0] ? "same" : "other"));
+    Serial.println(n > 3 ? 'y' : 'n');
+    DateTime later = DateTime(2024, 1, 31, 12, 0, 0) + TimeSpan(1, 0, 0, 0);
+    auto month = later.month();
+    Serial.println(month);
+    if (later > DateTime(2024, 1, 1) && s.length() > 2) Serial.println("later");
+    for (auto &name : names) { name += "ish"; Serial.println(name); }
+    blinker.update();
+    Serial.println(digitalRead(LED) + blinks);
+    auto add = [](int a, int b) -> int { return a + b; };
+    Serial.println(add(2, 3));
+}
+
+void run(void) {
+    numbers();
+    objects();
+    strings();
+    dates();
+    limits();
+    for (int i = 0; i < 200; i++) { String t = unit(i) + names[0]; shout(t); t = unit(i, t); }
+    for (int i = 0; i < 200; i++) { String again = "leak?"; again += i; DateTime t(2024, 1, 1); }
+    String alive = "memory ok";
+    Serial.println(alive);
+    Serial.println("done");
+    Serial.flush();
+}
+"""
+
+SKETCH = COMMON + r"""
+#include <avr/sleep.h>
+#include <EEPROM.h>
+#include <Servo.h>
+#include "relay.h"
+
+Relay relay(7);
+Servo servos[2];
+
 void hardware(void) {
     pinMode(13, OUTPUT);
     digitalWrite(13, HIGH);
@@ -123,6 +183,9 @@ void hardware(void) {
     Serial.println(relay.toggle());
     EEPROM.write(5, 123);
     Serial.println(EEPROM.read(5));
+    EEPROM[6] = 9;
+    int twice = EEPROM[6] * 2;
+    show(twice);
     servos[1].attach(9);
     servos[1].write(90);
     Serial.println(servos[1].read());
@@ -135,22 +198,24 @@ void hardware(void) {
 void setup(void) {
     Serial.begin(115200);
     while (!Serial);
-    numbers();
-    objects();
-    strings();
-    dates();
     hardware();
-    for (int i = 0; i < 200; i++) { String again = "leak?"; again += i; DateTime t(2024, 1, 1); }
-    String alive = "memory ok";
-    Serial.println(alive);
-    Serial.println("done");
-    Serial.flush();
+    run();
     noInterrupts();  // simavr stops when the CPU sleeps forever
     sleep_mode();
 }
 
 void loop(void) {}
 """
+
+
+def write_project(project, name, text, ini):
+    for path, content in (("platformio.ini", ini), ("src/" + name, text),
+                          ("lib/Counter/Counter.h", COUNTER), ("src/relay.h", RELAY),
+                          ("src/relay.cpp", RELAY_CPP)):
+        path = os.path.join(project, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
 
 
 @unittest.skipUnless(PIO, "PlatformIO is not installed")
@@ -161,13 +226,7 @@ class VirtualBoardTest(unittest.TestCase):
 
     def run_sketch(self, name, text, ini=INI):
         project = os.path.join(self.tmp, name.replace(".", "_"))
-        for path, content in (("platformio.ini", ini), ("src/" + name, text),
-                              ("lib/Counter/Counter.h", COUNTER), ("src/relay.h", RELAY),
-                              ("src/relay.cpp", RELAY_CPP)):
-            path = os.path.join(project, path)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w") as f:
-                f.write(content)
+        write_project(project, name, text, ini)
         build = subprocess.run([PIO, "run", "-d", project], capture_output=True, text=True)
         self.assertEqual(build.returncode, 0, build.stdout[-3000:] + build.stderr[-3000:])
         board = subprocess.run(

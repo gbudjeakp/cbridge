@@ -8,6 +8,23 @@ String::String(const char *s) { snprintf(text, sizeof(text), "%s", s); }
 String::String(const String &s) { memcpy(text, s.text, sizeof(text)); }
 String &String::operator=(const String &s) { memcpy(text, s.text, sizeof(text)); return *this; }
 unsigned int String::length() const { return strlen(text); }
+String::String(int n) { snprintf(text, sizeof(text), "%d", n); }
+String::String(char c) { snprintf(text, sizeof(text), "%c", c); }
+String::String(double n, unsigned char d) { snprintf(text, sizeof(text), "%.*f", d, n); }
+String String::substring(unsigned int from, unsigned int to) const {
+    String s(text + from);
+    s.text[to - from] = 0;
+    return s;
+}
+static StringSumHelper &sum(const StringSumHelper &a, const String &b) {
+    StringSumHelper &s = const_cast<StringSumHelper &>(a);
+    s.concat(b);
+    return s;
+}
+StringSumHelper &operator+(const StringSumHelper &a, const String &b) { return sum(a, b); }
+StringSumHelper &operator+(const StringSumHelper &a, const char *b) { return sum(a, b); }
+StringSumHelper &operator+(const StringSumHelper &a, char b) { return sum(a, String(b)); }
+StringSumHelper &operator+(const StringSumHelper &a, int b) { return sum(a, String(b)); }
 bool String::equals(const String &s) const { return !strcmp(text, s.text); }
 bool String::concat(const String &s) { strncat(text, s.text, sizeof(text) - length() - 1); return true; }
 size_t Print::print(const char *s) { return write((const uint8_t *)s, strlen(s)); }
