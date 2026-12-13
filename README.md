@@ -29,7 +29,7 @@ You need a [PlatformIO](https://platformio.org) project that uses the Arduino fr
 1. Add cbridge to `platformio.ini`, next to the other libraries you use:
 
    ```ini
-   lib_deps = https://github.com/gbudjeakp/cbridge.git#v0.2.0
+   lib_deps = gbudjeakp/cbridge
    ```
 
 2. Name your file `main.c` and add `#include <cbridge.h>`.

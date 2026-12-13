@@ -34,9 +34,12 @@ public:
     ~Counter() { say("end "); }
     Counter &add(int by = 1) { n += by; return *this; }
     void split(int &tens, int &ones) const { tens = n / 10; ones = n % 10; }
+    // Global constructors must stay silent: on an UNO R4 the sketch never starts otherwise.
+    static void start() { started() = true; }
     int n;
 private:
-    void say(const char *what) { Serial.print(what); Serial.println(n); }
+    static bool &started() { static bool on = false; return on; }
+    void say(const char *what) { if (started()) { Serial.print(what); Serial.println(n); } }
 };
 """
 
@@ -152,6 +155,7 @@ void limits(void) {
 }
 
 void run(void) {
+    Counter::start();
     numbers();
     objects();
     strings();
