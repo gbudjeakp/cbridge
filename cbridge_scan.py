@@ -26,6 +26,10 @@ def strip_code(text):
     return _strip(text, keep_strings=False)
 
 
+def strip_comments(text):
+    return _strip(text, keep_strings=True)
+
+
 def balanced(text, start):
     """text[start] is '('; return the index just past the matching ')'."""
     depth, i = 0, start

@@ -215,6 +215,13 @@ def project_sources():
                 "cbridge.h" in Sources.from_dirs([path]).includes:
             dirs.append(path)
     sources = Sources.from_dirs(dirs)
+    # C files that build_src_filter leaves out are not part of this build
+    src_dir = os.path.abspath(dirs[0])
+    built = {os.path.join(src_dir, os.path.normpath(p))
+             for p in env.MatchSourceFiles(src_dir, env.get("SRC_FILTER"))}
+    sources = Sources({path: text for path, text in sources.texts.items()
+                       if path.endswith(".h") or os.path.abspath(path) in built or
+                       not os.path.abspath(path).startswith(src_dir + os.sep)})
     return sources if "cbridge.h" in sources.includes else None
 
 
@@ -370,6 +377,8 @@ class CBridgeLibrary(type(library)):
             self.active = sources is not None
             if self.active:
                 translated, as_cpp = generate(sources)
+                # with 'lib_ldf_mode = off' PlatformIO does not add the other libraries
+                self.env.AppendUnique(CPPPATH=[d for d in include_dirs() if d != LIB_DIR])
                 if "-flto" in env.Flatten(env.get("LINKFLAGS", [])):
                     # C only knows the size of C++ objects; the linker reports the difference
                     self.env.Append(LINKFLAGS=["-Wno-lto-type-mismatch"])

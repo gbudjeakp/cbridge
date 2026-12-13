@@ -34,6 +34,9 @@ class String {
 public:
     String(const char *s = "");
     String(const String &s);
+    explicit String(int n);
+    explicit String(char c);
+    explicit String(double n, unsigned char digits = 1);
     String &operator=(const String &s);
     const char *c_str() const { return text; }
     unsigned int length() const;
@@ -41,10 +44,26 @@ public:
     bool concat(const String &s);
     bool operator==(const char *s) const { return equals(s); }
     bool operator!=(const char *s) const { return !equals(s); }
+    bool operator==(const String &s) const { return equals(s); }
+    bool operator!=(const String &s) const { return !equals(s); }
     String &operator+=(const char *s) { concat(s); return *this; }
+    String &operator+=(const String &s) { concat(s); return *this; }
+    char operator[](unsigned int i) const { return text[i]; }
+    char &operator[](unsigned int i) { return text[i]; }
+    String substring(unsigned int from, unsigned int to) const;
 private:
-    char text[32];
+    char text[64];
 };
+
+class StringSumHelper : public String {  // like the real one
+public:
+    StringSumHelper(const String &s) : String(s) {}
+    StringSumHelper(const char *s) : String(s) {}
+};
+StringSumHelper &operator+(const StringSumHelper &a, const String &b);
+StringSumHelper &operator+(const StringSumHelper &a, const char *b);
+StringSumHelper &operator+(const StringSumHelper &a, char b);
+StringSumHelper &operator+(const StringSumHelper &a, int b);
 
 class Print {
 public:

@@ -1,6 +1,6 @@
 {
   "name": "cbridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Write Arduino programs in C and call the C++ Arduino APIs and libraries from them, without writing wrappers.",
   "keywords": [
     "c",

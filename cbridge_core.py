@@ -19,11 +19,12 @@ import clang.cindex as ci
 from clang.cindex import AccessSpecifier, CursorKind as CK, TypeKind as TK
 
 from cbridge_cxx import Member, Translator, Value
-from cbridge_scan import Sources, split_args, strip_code
+from cbridge_lower import Lowered
+from cbridge_scan import Sources, split_args, strip_code, strip_comments
 
 PROBE_FILE = "cbridge_probe.cpp"
 MAX_DISPATCH_ARGS = 16
-MAX_PASSES = 10
+MAX_PASSES = 30
 STUB_DIR = os.path.abspath("cbridge_stub")
 
 INTEGERS = {
@@ -65,6 +66,29 @@ template <int Id, class T> static T *cbridge_keep(T &&value) {
     return new (slot, cbridge_place()) T(static_cast<T &&>(value));
 }
 template <class T> static void cbridge_destroy(T *p) { p->~T(); }
+// Temporary objects and arrays of objects of C functions.
+template <class T> using cbridge_type = T;
+template <class T> struct cbridge_slot { unsigned char live; alignas(T) unsigned char value[sizeof(T)]; };
+template <class T> static T *cbridge_use(cbridge_slot<T> *slot, bool live) {
+    T *p = reinterpret_cast<T *>(slot->value);
+    if (slot->live) p->~T();
+    slot->live = live;
+    return p;
+}
+template <class T> struct cbridge_result {
+    cbridge_slot<T> slot;
+    cbridge_result() { slot.live = false; }
+    ~cbridge_result() { cbridge_use<T>(&slot, false); }
+    T *place() { return cbridge_use<T>(&slot, true); }
+};
+extern "C" { typedef struct { void *first; size_t count; } cbridge_array; }
+template <class T> static cbridge_array cbridge_make_all(T *first, size_t from, size_t count) {
+    for (size_t i = from; i < count; i++) new ((void *)(first + i), cbridge_place()) T();
+    return cbridge_array{first, count};
+}
+template <class T> static void cbridge_end_all(cbridge_array *a) {
+    for (size_t i = a->count; i-- > 0;) static_cast<T *>(a->first)[i].~T();
+}
 template <class P> static int cbridge_vprintf(P &out, const char *format, va_list args) {
     va_list copy;
     va_copy(copy, args);
@@ -132,6 +156,7 @@ class TypeMapper:
         self.c_types = c_types    # {name: C spelling} already visible to C
         self.opaque = opaque      # records whose fields must stay hidden
         self.typedefs = OrderedDict()  # key -> (name, C line, C++ line)
+        self.function_names = {}       # C declaration -> name of the first typedef for it
         self.records = OrderedDict()   # C name -> definition cursor
         self.bodies = {}               # C name -> struct body or None
         self.order = []                # records in definition order
@@ -160,9 +185,10 @@ class TypeMapper:
         args = [] if fn.kind == TK.FUNCTIONNOPROTO else [slot(a) for a in fn.argument_types()]
         if fn.kind == TK.FUNCTIONPROTO and fn.is_function_variadic():
             args.append("...")
-        name = self._typedef(("fn", cpp_type), "fn",
-                             "%s (*{})(%s)" % (ret, ", ".join(args) or "void"), cpp_type)
-        return Mapped(name)
+        c_decl = "%s (*{})(%s)" % (ret, ", ".join(args) or "void")
+        name = self._typedef(("fn", cpp_type), "fn", c_decl, cpp_type)
+        # different C++ types can be the same one in C
+        return Mapped(self.function_names.setdefault(c_decl, name), name)
 
     @staticmethod
     def _enum_base(ct):
@@ -455,6 +481,31 @@ class Variant:
         return "%s;" % expr if self.result.c == "void" else "return %s;" % expr
 
 
+class Call:
+    """A generated function for one C++ expression of a C file."""
+
+    def __init__(self, name, code, variables, alone, macros):
+        self.name, self.code, self.variables, self.alone = name, code, variables, alone
+        self.defines, self.undefines = macros
+        self.kind, self.result, self.cls = "value", Mapped("void"), None
+
+    def signature(self, cpp=False):
+        result = self.result.cpp if cpp else self.result.c
+        parts = ["%s cbridge_out" % result] if self.kind == "object" else []
+        parts += ["const void *cbridge_a%d" % i for i in range(len(self.variables))]
+        return "%s %s(%s)" % (result, self.name, ", ".join(parts) or "void")
+
+    def definition(self):
+        lines = ['extern "C" %s {' % self.signature(cpp=True)]
+        lines += ["    auto &%s = *(cbridge_type<%s> *)cbridge_a%d;" % (name, type_, i)
+                  for i, (name, type_) in enumerate(self.variables)]
+        lines += self.defines
+        # a non-void expression must not be returned from a void function
+        lines.append("    (void)(%s);" % self.code if self.result.c == "void" else
+                     "    return %s;" % self.result.ret.format(self.code))
+        return lines + self.undefines + ["}"]
+
+
 class PrintfVariant(Variant):
     """obj_printf(format, ...) for anything derived from Print."""
 
@@ -591,6 +642,10 @@ class ProjectC:
     def __init__(self, sources, args, stub_headers, cpp_headers):
         self.names, self.macros, self.constants = set(), {}, {}
         self.types, self.const_variables = set(), set()
+        self.variables = {}        # name -> C type of the variables at file scope
+        self.function_macros = {}  # name -> '#define' line
+        self.type_texts = {}       # name -> (path, offset, definition)
+        self.enumerators = set()
         # function bodies are skipped while parsing, so look for the definition in the text
         self.defines_setup = any(re.search(r"\bsetup\s*\([^()]*\)\s*\{", text)
                                  for text in sources.texts.values())
@@ -605,6 +660,20 @@ class ProjectC:
                 if c.location.file is None or c.location.file.name != path:
                     continue
                 self._add(c)
+                if (c.kind in RECORDS and c.is_definition() or
+                        c.kind in (CK.TYPEDEF_DECL, CK.ENUM_DECL)):
+                    self._add_type(c, path, text)
+
+    def _add_type(self, c, path, text):
+        """Remember the text of a type, for C++ code that uses it."""
+        raw = text.encode("utf-8")
+        start, end = c.extent.start.offset, c.extent.end.offset
+        found = (path, start, strip_comments(raw[start:end].decode("utf-8", "replace")) + ";")
+        names = [c.spelling] if c.spelling and not is_anonymous(c.spelling) else []
+        if c.kind == CK.ENUM_DECL:
+            names += [e.spelling for e in c.get_children()]
+        for name in names:  # 'typedef struct P { } P' comes after its struct
+            self.type_texts[name] = found
 
     def _add(self, c):
         name = c.spelling
@@ -615,9 +684,16 @@ class ProjectC:
                              tokens[1].extent.start.offset == tokens[0].extent.end.offset)
             if not function_like and len(tokens) > 1:
                 self.macros[name] = " ".join(t.spelling for t in tokens[1:])
+            elif function_like:
+                words = [t.spelling for t in tokens]
+                close = words.index(")")
+                self.function_macros[name] = "#define %s%s %s" % (
+                    name, "".join(words[1:close + 1]), " ".join(words[close + 1:]))
         elif c.kind in (CK.FUNCTION_DECL, CK.VAR_DECL):
             self.names.add(name)
             ct = c.type.get_canonical()
+            if c.kind == CK.VAR_DECL:
+                self.variables[name] = re.sub(r"\b_Bool\b", "bool", c.type.spelling)
             if c.kind == CK.VAR_DECL and ct.is_const_qualified() and ct.kind in ARITHMETIC:
                 # the tokens of 'b' in 'const int a = 1, b = 2;' start at 'const'
                 words = [t.spelling for t in c.get_tokens() if t.kind != ci.TokenKind.COMMENT]
@@ -640,15 +716,44 @@ class ProjectC:
             self.names.add(name)
             self.types.add(name)
 
-    def expand(self, text, seen=()):
+    def expand(self, text, seen=(), constants=True):
         """Replace the C files' own macros and constants, so C++ can use the text."""
         def replace(match):
             word = match.group(0)
             if word[0] in "\"'" or word in seen:
                 return word
-            value = self.macros.get(word, self.constants.get(word))
-            return word if value is None else self.expand(value, tuple(seen) + (word,))
+            value = self.macros.get(word, self.constants.get(word) if constants else None)
+            return word if value is None else self.expand(value, tuple(seen) + (word,), constants)
         return re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[A-Za-z_]\w*', replace, text)
+
+    def macro_lines(self, text):
+        """The C files' function-like macros that text uses."""
+        out, pending = OrderedDict(), re.findall(r"[A-Za-z_]\w*", text)
+        while pending:
+            name = pending.pop()
+            if name in self.function_macros and name not in out:
+                head, body = self.function_macros[name].split(")", 1)
+                out[name] = head + ")" + self.expand(body)
+                pending += re.findall(r"[A-Za-z_]\w*", out[name])
+        return list(out.values()), ["#undef %s" % name for name in out]
+
+    def type_lines(self, text):
+        """Definitions of the C files' own types and constants that text uses."""
+        found, pending, done = {}, re.findall(r"[A-Za-z_]\w*", text), set()
+        constants = OrderedDict()
+        while pending:
+            name = pending.pop()
+            if name in done:
+                continue
+            done.add(name)
+            if name in self.type_texts:
+                found[self.type_texts[name][:2]] = self.expand(
+                    self.type_texts[name][2], constants=False)
+                pending += re.findall(r"[A-Za-z_]\w*", self.type_texts[name][2])
+            elif name in self.const_variables:
+                constants[name] = "static %s %s = %s;" % (
+                    self.variables[name], name, self.expand(self.constants[name]))
+        return list(constants.values()) + [found[key] for key in sorted(found)]
 
 
 class Index:
@@ -659,6 +764,7 @@ class Index:
         self.variables, self.types, self.constants = {}, {}, {}
         self.functions = OrderedDict()  # C name -> {signature: cursor}
         self.templates = {}             # C name -> (cursor, qualified name)
+        self.class_templates = {}       # C name -> qualified name
         self.macros = {}                # name -> cursor
         self.setup = None
         self.probe = {}                 # cbridge_probe_* declarations
@@ -690,9 +796,13 @@ class Index:
             names = (c_prefix + name, name)
             qualified = cpp_prefix + name
             if kind == CK.VAR_DECL:
+                if c.semantic_parent.kind in RECORDS:
+                    continue  # int Class::member = 1;
                 self._put(self.variables, names, (c, qualified))
             elif kind == CK.FUNCTION_TEMPLATE:
                 self._put(self.templates, names, (c, qualified))
+            elif kind == CK.CLASS_TEMPLATE:
+                self._put(self.class_templates, names, qualified)
             elif kind == CK.FUNCTION_DECL:
                 if name == "setup" and not cpp_prefix:
                     self.setup = c
@@ -782,12 +892,17 @@ class Bridge:
         self.cpp_headers = [path for path, text in active.items() if is_cpp_header(path, text)]
         self.originals = {path: text for path, text in sources.texts.items()
                           if path not in self.cpp_headers}
+        self.lowered = {path: Lowered(text) for path, text in active.items()
+                        if path not in self.cpp_headers}
         self.sources = self.written = Sources(
-            {path: text for path, text in active.items() if path not in self.cpp_headers})
+            {path: lowered.text for path, lowered in self.lowered.items()})
         self.mentioned = set()   # classes needed although the C code never names them
         self.sized = set()       # classes whose objects exist in C code
         self.native = set()      # objects declared with C++ syntax
-        self.calls = []          # like sources.expressions, for statements C cannot express
+        self.calls = OrderedDict()  # expressions that run in C++: key -> Call
+        self.own = {}            # path -> [Function], the functions of the C files
+        self.exports = {}        # path -> static variables and functions C++ uses
+        self.template_aliases = OrderedDict()  # C name -> 'Ring<int, 4>'
         self.strict = strict
         self.diagnostics, self.skipped, self.warnings = [], [], []
         self.shims = []          # headers C cannot include directly
@@ -795,9 +910,14 @@ class Bridge:
         self.opaque = set()
         self._find_headers()
         self.project = ProjectC(self.sources, c_args(self.args), self.shims, self.cpp_headers)
-        self.declared = OrderedDict()  # name -> (type, constructor args, array dimensions)
+        # classes written in the C files: [(path, line, C++ code)]
+        self.own_classes = [(path, line, self.project.expand(strip_comments(code), (), False))
+                            for path, lowered in self.lowered.items()
+                            for line, code in lowered.cpp]
+        # name -> (type, constructor arguments, array dimensions, arguments are elements)
+        self.declared = OrderedDict()
         for name, typ, ctor, _ in self.sources.objects:
-            self.declared[name] = (self.project.expand(typ), self.project.expand(ctor), "")
+            self.declared[name] = (self.project.expand(typ), self.project.expand(ctor), "", False)
 
     # -- headers ----------------------------------------------------------
     def _find_headers(self):
@@ -818,6 +938,10 @@ class Bridge:
                             c_args(self.args))
             problems = [d for d in errors(tu)]
             missing = [d for d in problems if "'%s' file not found" % header in d.spelling]
+            if missing:  # <vector> is only there for C++
+                tu = parse_text(PROBE_FILE, "#include <Arduino.h>\n#include <%s>\n" % header,
+                                ["-x", "c++"] + self.args)
+                missing = [d for d in errors(tu) if "'%s' file not found" % header in d.spelling]
             if missing:
                 raise RuntimeError(
                     "cbridge: header <%s> not found. Is its library installed in this project?"
@@ -836,13 +960,29 @@ class Bridge:
             self.incomplete = True
         return self.requests[key][0] if self.requests[key][0] < self.parsed_requests else None
 
+    def _own_code(self):
+        """Type definitions of the C files that C++ code needs."""
+        text = [code for _, _, code in self.own_classes] + list(self.template_aliases.values())
+        for call in self.calls.values():
+            text += [call.code] + [type_ for _, type_ in call.variables]
+        text += [lines for key, (_, lines) in self.requests.items() if key[0] == "call"
+                 for lines in lines]
+        return self.project.type_lines("\n".join(text))
+
     def _probe_source(self):
         lines = ["#include <Arduino.h>"] + ["#include <%s>" % h for h in self.includes]
+        lines += ["template <class T> using cbridge_type = T;"] + self._own_code()
+        lines += [code for _, _, code in self.own_classes]
+        lines += ["typedef %s %s;" % (cpp, name) for name, cpp in self.template_aliases.items()]
         for name, spec in self.declared.items():
             if spec:
                 lines.append("extern %s *cbridge_probe_obj_%s;" % (spec[0], name))
-        for _, extra in self.requests.values():
+                lines.append("extern %s %s%s;" % (spec[0], name, spec[2]))
+        self.request_lines = {}  # key -> (first line, last line)
+        for key, (_, extra) in self.requests.items():
+            first = "\n".join(lines).count("\n") + 2
             lines += extra
+            self.request_lines[key] = first, first + len(extra) - 1
         return "\n".join(lines) + "\n"
 
     def _parse(self):
@@ -1085,6 +1225,19 @@ class Bridge:
         out = []
         prefix = record_name(spelling) + "_cbridge_"
         helpers = [name for name in ("init", "temp") if prefix + name in self.sources.words]
+        if prefix + "init_all" in self.sources.words:
+            out.append(Variant("cbridge_init_all", [Mapped("size_t"), Mapped("size_t")],
+                               Mapped("cbridge_array"), "cbridge_make_all<%s>(self, {})" % spelling,
+                               self_param))
+        if prefix + "end_all" in self.sources.words:
+            out.append(Variant("cbridge_end_all", [], Mapped("void"),
+                               "cbridge_end_all<%s>(self{})" % spelling, Mapped("cbridge_array *")))
+        slot = Mapped(prefix + "slot *", "cbridge_slot<%s> *" % spelling)
+        for name, live, made in (("slot_use", "true", Mapped(self_param.c, self_param.cpp)),
+                                 ("slot_end", "false", Mapped("void"))):
+            if prefix + name in self.sources.words:
+                code = "cbridge_use<%s>(self{}, %s)" % (spelling, live)
+                out.append(Variant("cbridge_" + name, [], made, code, slot))
         calls = {"new": "new %s({})", "init": "new ((void *)self, cbridge_place()) %s({})",
                  "temp": "%s({})"}
 
@@ -1202,7 +1355,7 @@ class Bridge:
             if t is None or canonical_record(t) is None:
                 raise RuntimeError("cbridge: unknown C++ class '%s' for object '%s'. Include the "
                                    "header that declares it.\n%s" % (spec[0], name, self._diag_text()))
-            args = "(%s)" % spec[1] if spec[1] else ""
+            args = (" = {%s}" if spec[3] else "(%s)") % spec[1] if spec[1] else ""
             out[name] = (t, name, None, ["%s %s%s%s;" % (spec[0], name, spec[2], args)])
         wanted = list(self.index.variables) + [m for m in self.index.macros if m in self.wanted]
         for name in sorted(set(wanted)):
@@ -1450,6 +1603,7 @@ class Bridge:
                         word in self.index.constants or word in self.index.variables or \
                         word in self.index.functions or word in self.index.macros or \
                         word in self.index.types or word in self.forwarded or \
+                        word.endswith("_cbridge_slot") or \
                         any(a is not api and word.startswith(a.prefix + "_") and
                             len(a.prefix) > len(api.prefix) for a in apis):
                     continue
@@ -1506,12 +1660,12 @@ class Bridge:
         """Value of a 'const int' variable, which C++ accepts as a constant but C does not."""
         return self.project.expand(name) if name in self.project.const_variables else None
 
-    def define(self, name, cls, dims, args):
+    def define(self, name, cls, dims, args, elements=False):
         """A C file defines a C++ object at file scope."""
         self.project.names.discard(name)
         self.project.constants.pop(name, None)
         spelling = self.mapper.records[cls].type.get_canonical().spelling
-        spec = (spelling, self.project.expand(args), self.project.expand(dims))
+        spec = (spelling, self.project.expand(args), self.project.expand(dims), elements)
         self.native.add(name)
         if self.declared.get(name) != spec:
             self.declared[name] = spec
@@ -1519,15 +1673,178 @@ class Bridge:
         if dims:
             self.needs_size(cls)
 
-    def run_in_cpp(self, code):
-        """Name of a C function running one C++ statement."""
-        names = [name for _, name, _, text, _ in self.calls if text == code]
-        if names:
-            return names[0]
-        name = "cbridge_call_%d" % len(self.calls)
-        self.calls.append(("void", name, "(void)", code, ""))
-        self.incomplete = True
+    def is_class_template(self, name):
+        return name in self.index.class_templates and name not in self.project.names
+
+    def template_alias(self, spelling):
+        """The C name for a type like 'Ring<int, 4>'."""
+        spelling = self.project.expand(spelling)
+        name = record_name(spelling)
+        if name not in self.template_aliases:
+            self.template_aliases[name] = spelling
+            self.wanted.add(name)
+            self.incomplete = True
         return name
+
+    def canonical(self, text):
+        """One spelling for a C or C++ type: 'byte' -> 'unsigned char'."""
+        match = re.match(r"(const )?(?:struct |enum |union )?([\w ]+?)\s*((?:\*\s*)*)$", text)
+        if not match:
+            return text
+        base = match.group(2)
+        if base in self.class_names:
+            base = self.class_names[base]
+        elif base in self.index.types and base not in self.project.types and \
+                self.index.types[base].get_canonical().kind in ARITHMETIC:
+            base = self.index.types[base].get_canonical().spelling
+        else:
+            words = sorted(base.split())
+            if set(words) <= {"unsigned", "signed", "long", "short", "int", "char"}:
+                size = " ".join(w for w in words if w in ("long", "short", "char"))
+                sign = "unsigned " if "unsigned" in words else \
+                    "signed " if "signed" in words and size == "char" else ""
+                base = sign + (size or "int")
+        stars = match.group(3).replace(" ", "")
+        return (match.group(1) or "") + base + (" " + stars if stars else "")
+
+    def own_functions(self, path, name):
+        """The functions called name that the C file at path can call, one per overload."""
+        found = OrderedDict()
+        for other, functions in self.own.items():
+            for f in functions:
+                if f.name == name and (other == path or not f.static):
+                    known = found.get(f.key)
+                    if known is None or f.params and f.needed() < known.needed():
+                        found[f.key] = f
+        return list(found.values())
+
+    def variable_type(self, name):
+        """C++ type of a variable that another C file or header defines."""
+        if name in self.project.const_variables or name in self.declared:
+            return None
+        return self.project.variables.get(name)
+
+    def dispatch(self, options, arguments):
+        """C expression calling one of [(function, parameter types)] for the arguments."""
+        variants = []
+        for name, types in options:
+            v = Variant(name, [Mapped(self.canonical(t)) for t in types], None, "")
+            v.c_name = name
+            variants.append(v)
+        chosen = self._select(variants, 0, len(arguments)).replace("\\\n    ", "")
+        chosen = re.sub(r"_Generic\(\(a(\d+)\)", lambda m: "_Generic((%s)" % arguments[
+            int(m.group(1))], chosen)
+        return "%s(%s)" % (chosen, ", ".join(arguments))
+
+    def quietly(self, action):
+        """Run action without keeping the problems it reports."""
+        count = len(self.problems)
+        result = action()
+        del self.problems[count:]
+        return result
+
+    def _probe_call(self, code, variables, place):
+        """The type of a C++ expression; None if it is not known yet or not valid."""
+        key = ("call", code, tuple(variables))
+        parameters = ", ".join("cbridge_type<%s> &%s" % (type_, name) for name, type_ in variables)
+        defines, undefines = self.project.macro_lines(code)
+        n = self.request(key, lambda n: defines + [
+            "auto cbridge_probe_x%d(%s) -> decltype((%s));" % (n, parameters, code)] + undefines)
+        if n is None:
+            return None
+        first, last = self.request_lines[key]
+        for d in errors(self.tu):
+            if d.location.file and d.location.file.name == PROBE_FILE and \
+                    first <= d.location.line <= last:
+                if place:
+                    self.problem("%s: %s" % (place, d.spelling))
+                return None
+        probe = self.index.probe.get("cbridge_probe_x%d" % n)
+        return probe.result_type if probe is not None else None
+
+    def type_of(self, code, variables):
+        """C type of a C++ expression with a number or text as its value, or None."""
+        t = self._probe_call(self.project.expand(code, [v[0] for v in variables]),
+                             [(v[0], self.project.expand(v[1])) for v in variables], None)
+        if t is None:
+            return None
+        ct = t.get_canonical()
+        if ct.kind in REFERENCES:
+            ct = ct.get_pointee().get_canonical()
+        if ct.kind in ARITHMETIC:
+            return re.sub(r"\b(?:const|volatile) ", "", ct.spelling)
+        if ct.kind == TK.POINTER and ct.get_pointee().get_canonical().kind in ARITHMETIC:
+            return ct.spelling
+        return None
+
+    def evaluate(self, code, variables, alone, place):
+        """Make a C function running a C++ expression. variables: [(name, C++ type)].
+        Returns (function, Value or None, kind) or None. kind: 'value'; 'pointer' to the
+        result; 'object': the same, and the first argument says where to make it."""
+        code = self.project.expand(code, [name for name, _ in variables])
+        variables = [(name, self.project.expand(type_)) for name, type_ in variables]
+        t = self._probe_call(code, variables, place)
+        if t is None:
+            return None
+        key = (code, tuple(variables), alone)
+        call = self.calls.get(key)
+        if call is None:
+            call = self.calls[key] = Call("cbridge_call_%d" % len(self.calls), code, variables,
+                                          alone, self.project.macro_lines(code))
+            self.incomplete = True
+        try:
+            self._map_call(call, t)
+        except Unsupported as exc:
+            self.problem("%s: cannot be used in C, %s" % (place, exc))
+            return None
+        if call.cls:
+            self.mentioned.add(call.cls)
+        return call.name, Value(call.cls, call.pointers) if call.cls else None, call.kind
+
+    def _map_call(self, call, t):
+        ct = t.get_canonical()
+        call.kind, call.cls, call.pointers, call.spelling = "value", None, 0, None
+        reference = ct.kind in REFERENCES
+        target = ct.get_pointee().get_canonical() if reference else ct
+        if call.alone or target.kind == TK.VOID:
+            call.result = Mapped("void")
+        elif target.kind == TK.RECORD:
+            spelling = re.sub(r"\bconst ", "", target.spelling)
+            if record_name(spelling) == "StringSumHelper":  # only exists inside 'a + b'
+                target = self.index.types["String"].get_canonical() if "String" in \
+                    self.index.types else target
+                self.wanted.add("String")
+                spelling, reference = target.spelling, False
+            call.cls = self.mapper.record(target)
+            if ct.kind == TK.LVALUEREFERENCE and reference:
+                call.kind = "pointer"
+                call.result = Mapped("%s%s *" % ("const " if target.is_const_qualified() else "",
+                                                 call.cls), "%s *" % target.spelling, ret="&({})")
+            elif self.mapper.bodies.get(call.cls):
+                call.kind = "pointer"
+                self.mapper.keep_ids += 1
+                call.result = Mapped(call.cls + " *", spelling + " *",
+                                     ret="cbridge_keep<%d>({})" % self.mapper.keep_ids)
+            else:
+                call.kind, call.spelling = "object", spelling
+                call.result = Mapped(call.cls + " *", spelling + " *",
+                                     ret="new (cbridge_out, cbridge_place()) %s({})" % spelling)
+        else:
+            call.result = self.mapper.value(target)
+            match = re.match(r"(?:const )?(\w+) ((?:\* ?)+)$", call.result.c)
+            if match and match.group(1) not in C_ARITHMETIC and match.group(1) in self.mapper.records:
+                call.cls, call.pointers = match.group(1), match.group(2).count("*")
+
+    def _call_types(self):
+        """Describe the calls again, for the current TypeMapper."""
+        for (code, variables, _), call in self.calls.items():
+            probe = self.request(("call", code, variables), lambda n: [])
+            found = self.index.probe.get("cbridge_probe_x%s" % probe)
+            if found is not None:
+                try:
+                    self._map_call(call, found.result_type)
+                except Unsupported:
+                    pass
 
     def _member_api(self, value):
         if value.name:
@@ -1552,7 +1869,10 @@ class Bridge:
                                             for p in params) if m}
             return classes, bool(params) and all(p.reference for p in params)
 
-        return Member(function, value, result.reference, setter, parameter)
+        counts = {len(v.params) for v in group}
+        return Member(function, value, result.reference, setter, parameter,
+                      "cbridge_keep" in result.ret,
+                      None if any(isinstance(v, PrintfVariant) for v in group) else counts)
 
     def constructor(self, cls):
         api = self._member_api(Value(cls))
@@ -1564,6 +1884,32 @@ class Bridge:
         if not group or name in self.project.names:
             return None
         return self._member(name, group)
+
+    def has_field(self, cls, name):
+        """Can C use this member of a plain struct by itself?"""
+        return bool(self.mapper.bodies.get(cls)) and any(
+            c.kind == CK.FIELD_DECL and c.spelling == name or c.is_anonymous()
+            for c in self.mapper.records[cls].get_children())
+
+    def is_only_cpp(self, name, arguments):
+        """Is this a C++ function that has no C version for these arguments (Values)?"""
+        if name in self.project.names or name in self.scope.functions or \
+                name in self.scope.macros or name in self.index.macros:
+            return False
+        group = self.function_groups.get(name)
+        if name in self.index.templates and (not group or any(arguments)):
+            return True
+        return bool(group) and len(arguments) not in {len(v.params) for v in group}
+
+    def macro_needs_cpp(self, name):
+        """Is this a macro of the C files whose value is made with objects?"""
+        text = self.project.function_macros.get(name, self.project.macros.get(name))
+        if text is None or ";" in text or "{" in text:
+            return False
+        if name in self.project.function_macros:
+            text = text.split(")", 1)[1]
+        words = re.findall(r"[A-Za-z_]\w*(?= ?\()", text)
+        return any(self.is_object_class(self.class_names.get(w)) for w in words)
 
     def base(self, value, classes):
         """Function converting an object to the base class a parameter wants, if needed."""
@@ -1605,9 +1951,14 @@ class Bridge:
 
     def _translate(self):
         """Update the sources; True if that brought up names that are not handled yet."""
-        self.problems = []
-        texts = {path: Translator(self, os.path.basename(path)).translate(text)
-                 for path, text in self.written.texts.items()}
+        self.problems = ["%s:%d: %s" % (os.path.basename(path), line, message)
+                         for path, lowered in self.lowered.items()
+                         for line, message in lowered.problems]
+        translators = {path: Translator(self, path).prepare(text)
+                       for path, text in self.written.texts.items()}
+        self.own = {path: [f for f, _, _ in t.functions] for path, t in translators.items()}
+        self.project.names.update(f.name for functions in self.own.values() for f in functions)
+        texts = {path: t.translate() for path, t in translators.items()}
         sources = Sources(texts)
         sources.words |= self.mentioned | self.sources.words
         new = sources.words != self.sources.words
@@ -1619,7 +1970,10 @@ class Bridge:
         """{path: text} of the files that use C++ syntax."""
         problems, out = self.problems, {}
         for path, text in self.originals.items():
-            result = Translator(self, os.path.basename(path)).translate(text)
+            result = Translator(self, path).prepare(Lowered(text).text).translate()
+            names = self.exports.get(path, ())
+            result += "".join("\n__typeof__(%s) *const cbridge_s_%s = &%s;" % (n, n, n)
+                              for n in names) + "\n" * bool(names)
             if result != text:
                 out[path] = result
         for path in self.own_includes:  # for C, the generated header replaces it
@@ -1644,6 +1998,9 @@ class Bridge:
                     lines.append("struct %s { _Alignas(%d) unsigned char cbridge_bytes[%d]; };"
                                  % (cls, t.get_align(), t.get_size()))
                     self.layouts[cls] = t.get_size()
+                    if cls + "_cbridge_slot_use" in self.sources.words:
+                        lines.append("typedef struct { unsigned char live; %s value; } "
+                                     "%s_cbridge_slot;" % (cls, cls))
         return lines
 
     # -- output -----------------------------------------------------------
@@ -1673,7 +2030,7 @@ class Bridge:
                     t.get_canonical().kind != TK.RECORD or \
                     t.get_canonical().spelling.startswith("std::") or not canonical_record(t).is_definition() or \
                     not any(w == name or w.startswith(name + "_") for w in self.sources.words):
-                if name in self.written.words and t.get_canonical().kind == TK.RECORD and \
+                if (name in self.written.words or name in self.template_aliases) and t.get_canonical().kind == TK.RECORD and \
                         t.get_canonical().get_num_template_arguments() > 0:
                     # a name for a template like 'Ring<int, 4>': make the compiler expand it
                     self.request(("expand", name), lambda n: [
@@ -1681,10 +2038,14 @@ class Bridge:
                 continue
             try:
                 c_name = self.mapper.record(t)
-                apis.append(self._class_api(name, t, "(*self)", True))
+                # the translator uses the name of the class, people may use another one
+                if c_name not in self.class_apis:
+                    self.class_apis[c_name] = self._class_api(c_name, t, "(*self)", True)
+                    apis.append(self.class_apis[c_name])
+                if c_name != name and any(w.startswith(name + "_") for w in self.written.words):
+                    apis.append(self._class_api(name, t, "(*self)", True))
             except Unsupported:
                 continue
-            self.class_apis.setdefault(c_name, apis[-1])
             self.class_names[name] = self.class_names[c_name] = c_name
             self.apis_by_name.add(name)
             if c_name != name and name not in self.scope.types:
@@ -1700,6 +2061,7 @@ class Bridge:
         constant_header, constant_cpp = [], []
         macro_lines = self._constants(constant_header, constant_cpp)
         self._warn_unknown(apis)
+        self._call_types()
         return (apis, functions, object_header, object_cpp, aliases, method_macros,
                 constant_header, constant_cpp, macro_lines)
 
@@ -1716,16 +2078,18 @@ class Bridge:
         h += ["/* for editors that read the C files as C++ */",
               "#define CBRIDGE(...) struct cbridge_decl",
               '#define CBRIDGE_EXPR(ret, name, params, ...) extern "C" ret name params']
-        h += ["#else", "#include <stdbool.h>", "#include <stddef.h>", "#include <stdint.h>", "",
+        h += ["#else", "#include <stdbool.h>", "#include <stddef.h>", "#include <stdint.h>",
+              "#include <stdlib.h>" if "malloc" in self.sources.words else "",
               "/* CBRIDGE(Type, name, args...): the C++ object 'Type name(args...)' */",
               "#define CBRIDGE(...) struct cbridge_decl",
               "/* CBRIDGE_EXPR(type, name, (params), C++ expression): a C function running it */",
               "#define CBRIDGE_EXPR(ret, name, params, ...) ret name params", ""]
         h += self.mapper.record_lines() + aliases
+        h.append("typedef struct { void *first; size_t count; } cbridge_array;")
         h += [line for _, line, _ in self.mapper.typedefs.values()]
         h += self.mapper.body_lines() + self._storage_lines()
         h += constant_header + object_header
-        h += ["void %s(void);" % name for _, name, _, _, _ in self.calls] + [""]
+        h += [call.signature() + ";" for call in self.calls.values()] + [""]
         macros = []
         for api in apis + [functions]:
             if not api.groups:
@@ -1755,11 +2119,13 @@ class Bridge:
     def _c_globals(self, header):
         """C++ declarations of the C variables and functions that CBRIDGE(...) uses."""
         texts = [spec[1] + " " + spec[2] for spec in self.declared.values()]
-        texts += [self.project.expand(e[3]) for e in self.sources.expressions + self.calls]
+        texts += [self.project.expand(e[3]) for e in self.sources.expressions]
+        texts += [strip_code(code) for _, _, code in self.own_classes]
         words = {w for t in texts for w in re.findall(r"[A-Za-z_]\w*", t)} & self.project.names
         if not words:
             return []
         lines, found = [], set()
+        wrapped = self._wrap_functions(words, lines)
         unsaved = [(os.path.join(STUB_DIR, "cbridge.h"), header)]
         unsaved += [(os.path.join(STUB_DIR, s), '#include "cbridge.h"\n') for s in self.shims]
         unsaved += [(path, '#include "cbridge.h"\n') for path in self.cpp_headers]
@@ -1767,17 +2133,69 @@ class Bridge:
             tu = parse_text(path, text, ["-I", STUB_DIR] + c_args(self.args), unsaved)
             for c in tu.cursor.get_children():
                 if c.spelling not in words or c.spelling in found or \
+                        c.spelling in self.project.const_variables or \
+                        c.spelling in wrapped or \
                         c.kind not in (CK.VAR_DECL, CK.FUNCTION_DECL) or \
                         c.location.file is None or c.location.file.name != path:
                     continue
-                if c.storage_class == ci.StorageClass.STATIC:
-                    raise RuntimeError("cbridge: '%s' is used by a CBRIDGE declaration, so it "
-                                       "must not be static (%s)" % (c.spelling, path))
                 found.add(c.spelling)
                 spelling = re.sub(r"\b_Bool\b", "bool", c.type.get_canonical().spelling)
-                lines += ["using cbridge_t_%s = %s;" % (c.spelling, spelling),
-                          'extern "C" { extern cbridge_t_%s %s; }' % (c.spelling, c.spelling)]
+                lines += self.project.type_lines(spelling)
+                lines.append("using cbridge_t_%s = %s;" % (c.spelling, spelling))
+                if c.storage_class == ci.StorageClass.STATIC:  # its file exports a pointer
+                    self.exports.setdefault(path, []).append(c.spelling)
+                    lines += ['extern "C" { extern cbridge_t_%s *const cbridge_s_%s; }'
+                              % (c.spelling, c.spelling),
+                              "static cbridge_t_%s &%s = *cbridge_s_%s;" % ((c.spelling,) * 3)]
+                else:
+                    lines.append('extern "C" { extern cbridge_t_%s %s; }' % (c.spelling, c.spelling))
         return lines
+
+    def _wrap_functions(self, words, lines):
+        """C++ versions of the C files' functions that take or return objects, which are
+        different in C (see Translator). Returns the names."""
+        names = set()
+        for path, functions in self.own.items():
+            translator = Translator(self, path)
+            done = set()
+            for f in functions:
+                changed = f.params and any(p.reference or translator._is_object(p) for p in f.params)
+                several = len(self.own_functions(path, f.name)) > 1
+                if f.name not in words or f.params is None or f.key in done or not (
+                        changed or several or f.result.reference or translator._is_object(f.result)):
+                    continue
+                done.add(f.key)
+                names.add(f.name)
+                name = translator._c_name(f)
+                if name in {n for exported in self.exports.values() for n in exported}:
+                    continue
+                self.exports.setdefault(path, []).append(name)
+                types, parts, arguments = [], [], []
+                for i, p in enumerate(f.params):
+                    const = "const " if p.const and not p.pointers else ""
+                    pointer = p.reference or translator._is_object(p)
+                    types.append("%s%s%s" % ("const " if translator._is_object(p) else const, p.type,
+                                             " *" if pointer else ""))
+                    parts.append("%s%s %sa%d%s" % (const, p.type, "&" * p.reference, i, " = " +
+                                                   p.default if p.default else ""))
+                    arguments.append("%sa%d" % ("&" * pointer, i))
+                result, call = f.result.type, "cbridge_s_%s(%s)"
+                head = ("const " if f.result.const and not f.result.pointers else "") + result
+                if translator._is_object(f.result):
+                    types.insert(0, result + " *")
+                    arguments.insert(0, "r.place()")
+                    call = "cbridge_result<%s> r; return *%s" % (result, call)
+                elif f.result.reference:
+                    call, head = "return *" + call, head + " &"
+                elif result != "void":
+                    call = "return " + call
+                pointer = head.replace("&", "*") if f.result.reference else \
+                    result + " *" if translator._is_object(f.result) else head
+                lines.append('extern "C" { extern %s (*const cbridge_s_%s)(%s); }' % (
+                    pointer, name, ", ".join(types)))
+                lines.append("static inline %s %s(%s) { %s; }" % (
+                    head, f.name, ", ".join(parts), call % (name, ", ".join(arguments))))
+        return names
 
     def _cpp(self, built, header):
         apis, functions, _, object_cpp, _, _, _, constant_cpp, _ = built
@@ -1787,7 +2205,18 @@ class Bridge:
         c += ["#include <stdarg.h>", "#include <stdio.h>", "#include <stdlib.h>", "",
               "template <class F> using cbridge_ptr = F *;"]
         c += [line for _, _, line in self.mapper.typedefs.values()]
-        c += ["", CPP_HELPERS] + self._c_globals(header) + object_cpp + constant_cpp
+        own = {m for _, _, code in self.own_classes
+               for m in re.findall(r"\b(?:class|struct)\s+(\w+)", code)}
+        c += ["", CPP_HELPERS]
+        c += list(OrderedDict.fromkeys(self._own_code() + self._c_globals(header)))
+        c += ["extern %s %s%s;" % (spec[0], name, spec[2]) for name, spec in self.declared.items()
+              if self.own_classes and not own & set(re.findall(r"\w+", spec[0]))]
+        for path, line, code in self.own_classes:
+            c += ['#line %d "%s"' % (line, path.replace("\\", "/")), code]
+        if self.own_classes:
+            c.append('#line 1 "cbridge.cpp"')
+        c += ["typedef %s %s;" % (cpp, name) for name, cpp in self.template_aliases.items()]
+        c += object_cpp + constant_cpp
         c += ["", 'extern "C" {']
         for api in apis + [functions]:
             for name, group in api.groups.items():
@@ -1796,7 +2225,9 @@ class Bridge:
                     if self._used(base, v):
                         c += ["%s {" % v.signature(cpp=True), "    %s" % v.body(), "}"]
         c.append("}")
-        for ret, name, params, expr, _ in self.sources.expressions + self.calls:
+        for call in self.calls.values():
+            c += call.definition()
+        for ret, name, params, expr, _ in self.sources.expressions:
             # a non-void expression must not be returned from a void function
             body = "(void)(%s);" if ret == "void" else "return %s;"
             c.append('extern "C" %s %s%s { %s }'
