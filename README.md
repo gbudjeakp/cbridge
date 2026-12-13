@@ -1,6 +1,6 @@
 # cbridge
 
-**Write Arduino programs in C, and use C++ Arduino libraries exactly as the tutorials show.**
+**cbridge is a PlatformIO library that lets you write Arduino sketches in C (main.c) while using C++ Arduino libraries with their normal syntax: `dht.begin()`, `String + String`, lambdas, classes. You only add `#include <cbridge.h>`.**
 
 ```c
 #include <Arduino.h>
