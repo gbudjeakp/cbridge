@@ -39,11 +39,15 @@ functions before compiling.
 cbridge is installed like any other library. Your project, boards, libraries and `platformio.ini` stay
 the way you set them up.
 
-1. Install it in your project, in one of these ways:
+1. Add it to the environment in your `platformio.ini`:
 
-   - clone or copy this repo into the project's `lib/` folder, or
-   - `pio pkg install --library https://github.com/gbudjeakp/cbridge.git`, or
-   - for a copy elsewhere on your computer, `pio pkg install --library symlink:///path/to/cbridge`.
+   ```ini
+   lib_deps = https://github.com/gbudjeakp/cbridge.git#v0.1.0
+   ```
+
+   If you already have `lib_deps`, add the URL as another line. PlatformIO downloads cbridge on the next
+   build. `#v0.1.0` keeps you on that [release](https://github.com/gbudjeakp/cbridge/releases); change
+   it to upgrade.
 
 2. Write C, for example the program above as `src/main.c`, and include `cbridge.h`.
 
@@ -153,6 +157,9 @@ The editor may then complain about C that C++ does not allow, such as `int *p = 
    C++ compiler: it handles the syntax listed above and leaves everything else to the C compiler.
 
 ## Development
+
+To try changes to cbridge in a project, point the project at your copy with
+`lib_deps = symlink:///path/to/cbridge`. To run the tests:
 
 ```sh
 pip install libclang
